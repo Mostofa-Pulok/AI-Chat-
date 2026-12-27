@@ -1,0 +1,6 @@
+{
+  "name": "SheetBot — WhatsApp & Google Sheets AI Chatbot",
+  "description": "Connect Google Sheets to a multilingual WhatsApp AI chatbot powered by Gemini with live simulation and Meta WhatsApp Cloud API webhooks.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

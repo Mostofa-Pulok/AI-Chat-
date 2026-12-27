@@ -1,0 +1,270 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() &&
+        request.auth.token.email == 'mostofarenew@gmail.com';
+    }
+
+    function isValidId(id) {
+      return id is string &&
+        id.size() >= 1 &&
+        id.size() <= 128 &&
+        id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidChatUser(data, expectedUid) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'displayName',
+          'loginCount',
+          'firstLoginAt',
+          'lastLoginAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'email',
+          'displayName',
+          'photoUrl',
+          'loginCount',
+          'firstLoginAt',
+          'lastLoginAt'
+        ]) &&
+        data.uid is string &&
+        data.uid == expectedUid &&
+        isValidId(data.uid) &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 254 &&
+        data.email == request.auth.token.email &&
+        data.displayName is string &&
+        data.displayName.size() >= 1 &&
+        data.displayName.size() <= 160 &&
+        (!data.keys().hasAny(['photoUrl']) ||
+          (data.photoUrl is string && data.photoUrl.size() <= 500)) &&
+        data.loginCount is int &&
+        data.loginCount >= 1 &&
+        data.loginCount <= 1000000 &&
+        data.firstLoginAt is timestamp &&
+        data.lastLoginAt is timestamp;
+    }
+
+    function isValidAppSetting(data) {
+      return data.keys().hasAll(['updatedBy', 'lastSheetSyncAt']) &&
+        data.keys().hasOnly(['webhookUrl', 'updatedBy', 'lastSheetSyncAt']) &&
+        data.updatedBy is string &&
+        data.updatedBy == request.auth.uid &&
+        isValidId(data.updatedBy) &&
+        data.lastSheetSyncAt is timestamp &&
+        (!data.keys().hasAny(['webhookUrl']) ||
+          (data.webhookUrl is string && data.webhookUrl.size() <= 500));
+    }
+
+    function isValidCashFlowEntry(data, expectedId) {
+      return data.keys().hasAll([
+          'id',
+          'date',
+          'description',
+          'category',
+          'credit',
+          'debit',
+          'enteredBy',
+          'enteredByEmail',
+          'enteredByUid',
+          'rawNote',
+          'sheetSynced',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'date',
+          'description',
+          'category',
+          'credit',
+          'debit',
+          'enteredBy',
+          'enteredByEmail',
+          'enteredByUid',
+          'rawNote',
+          'sheetSynced',
+          'createdAt'
+        ]) &&
+        data.id is string &&
+        data.id == expectedId &&
+        isValidId(data.id) &&
+        data.date is string &&
+        data.date.size() >= 4 &&
+        data.date.size() <= 40 &&
+        data.description is string &&
+        data.description.size() >= 1 &&
+        data.description.size() <= 300 &&
+        data.category is string &&
+        data.category.size() >= 1 &&
+        data.category.size() <= 60 &&
+        data.credit is number &&
+        data.credit >= 0 &&
+        data.credit <= 100000000 &&
+        data.debit is number &&
+        data.debit >= 0 &&
+        data.debit <= 100000000 &&
+        (data.credit > 0 || data.debit > 0) &&
+        data.enteredBy is string &&
+        data.enteredBy.size() >= 1 &&
+        data.enteredBy.size() <= 160 &&
+        data.enteredByEmail is string &&
+        data.enteredByEmail.size() >= 3 &&
+        data.enteredByEmail.size() <= 254 &&
+        data.enteredByUid is string &&
+        isValidId(data.enteredByUid) &&
+        data.rawNote is string &&
+        data.rawNote.size() >= 1 &&
+        data.rawNote.size() <= 1500 &&
+        data.sheetSynced is bool &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidPublicBotConfig(data) {
+      return data.keys().hasAll([
+          'businessName',
+          'botName',
+          'replyLanguage',
+          'fallbackMessage',
+          'updatedBy',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'businessName',
+          'botName',
+          'replyLanguage',
+          'fallbackMessage',
+          'updatedBy',
+          'updatedAt'
+        ]) &&
+        data.businessName is string &&
+        data.businessName.size() >= 1 &&
+        data.businessName.size() <= 100 &&
+        data.botName is string &&
+        data.botName.size() >= 1 &&
+        data.botName.size() <= 100 &&
+        data.replyLanguage in ['auto', 'bn', 'banglish', 'en'] &&
+        data.fallbackMessage is string &&
+        data.fallbackMessage.size() >= 1 &&
+        data.fallbackMessage.size() <= 1000 &&
+        data.updatedBy is string &&
+        data.updatedBy == request.auth.uid &&
+        isValidId(data.updatedBy) &&
+        data.updatedAt is timestamp;
+    }
+
+    // Connection probe document
+    match /test/connection {
+      allow get: if isSignedIn();
+      allow write: if false;
+    }
+
+    // Chat Users: PII isolated to owner or verified admin
+    match /chat_users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidChatUser(incoming(), userId) &&
+        incoming().loginCount == 1 &&
+        incoming().firstLoginAt == request.time &&
+        incoming().lastLoginAt == request.time;
+
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidChatUser(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().firstLoginAt == existing().firstLoginAt &&
+        incoming().lastLoginAt == request.time &&
+        incoming().loginCount == existing().loginCount + 1 &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'photoUrl',
+          'loginCount',
+          'lastLoginAt'
+        ]);
+
+      allow delete: if isAdmin();
+    }
+
+    // Admin-only settings
+    match /settings/{settingId} {
+      allow get, list: if isAdmin();
+      allow create, update: if isAdmin() &&
+        isValidId(settingId) &&
+        isValidAppSetting(incoming()) &&
+        incoming().lastSheetSyncAt == request.time;
+      allow delete: if isAdmin();
+    }
+
+    // Shared CashFlow ledger entries logged via Cash@ messages
+    match /cashflow_entries/{entryId} {
+      allow get, list: if isVerifiedUser();
+
+      allow create: if isVerifiedUser() &&
+        isValidId(entryId) &&
+        isValidCashFlowEntry(incoming(), entryId) &&
+        incoming().enteredByEmail == request.auth.token.email &&
+        incoming().enteredByUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+
+      allow update: if isAdmin() &&
+        isValidId(entryId) &&
+        isValidCashFlowEntry(incoming(), entryId) &&
+        incoming().id == existing().id &&
+        incoming().enteredByUid == existing().enteredByUid &&
+        incoming().enteredByEmail == existing().enteredByEmail &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'sheetSynced'
+        ]);
+
+      allow delete: if isAdmin();
+    }
+
+    // Public non-sensitive bot display config (writable only by verified admin)
+    match /public_config/{configId} {
+      allow get: if isValidId(configId);
+      allow list: if false;
+      allow create, update: if isAdmin() &&
+        isValidId(configId) &&
+        isValidPublicBotConfig(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin();
+    }
+  }
+}
