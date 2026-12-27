@@ -38,6 +38,7 @@ const BLOCKED_STATUS_REGEX =
 interface ChatUsersAccessCardProps {
   lang: UiLanguage;
   user: User | null;
+  adminToken?: string;
   hasGoogleToken: boolean;
   sheet: SheetData;
   onConnectGoogle: () => Promise<void>;
@@ -150,6 +151,7 @@ const APPS_SCRIPT_SNIPPET = `function doPost(e) {
 export const ChatUsersAccessCard: React.FC<ChatUsersAccessCardProps> = ({
   lang,
   user,
+  adminToken,
   hasGoogleToken,
   sheet,
   onConnectGoogle,
@@ -225,7 +227,10 @@ export const ChatUsersAccessCard: React.FC<ChatUsersAccessCardProps> = ({
     }));
 
   const refreshServerSheet = async () => {
-    const res = await fetch('/api/sheet/refresh', { method: 'POST' });
+    const res = await fetch('/api/sheet/refresh', {
+      method: 'POST',
+      headers: adminToken ? { 'X-Admin-Session': adminToken } : undefined,
+    });
     const data = await res.json();
     if (!res.ok) throw new Error(data?.error || 'Failed to refresh sheet.');
     if (data.sheet) {
@@ -471,6 +476,7 @@ export const ChatUsersAccessCard: React.FC<ChatUsersAccessCardProps> = ({
         headers: {
           'Content-Type': 'application/json',
           'X-Firebase-Auth': idToken,
+          ...(adminToken ? { 'X-Admin-Session': adminToken } : {}),
         },
         body: JSON.stringify({ webhookUrl: webhookUrl.trim() }),
       });

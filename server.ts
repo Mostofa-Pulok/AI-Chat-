@@ -114,6 +114,179 @@ let lastPublicRefreshMs = 0;
 let inFlightPublicRefresh: Promise<void> | null = null;
 let chatUsersWebhookUrl = '';
 
+interface PersistedAdminCredential {
+  adminId: string;
+  saltHex: string;
+  hashHex: string;
+}
+
+let savedAdminCredential: PersistedAdminCredential | null = null;
+const ADMIN_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const ADMIN_SESSION_SECRET =
+  process.env.ADMIN_SESSION_SECRET?.trim() ||
+  crypto.randomBytes(32).toString('hex');
+const revokedAdminTokenHashes = new Map<string, number>();
+const adminLoginAttempts = new Map<
+  string,
+  { count: number; resetAt: number }
+>();
+
+function hashPasswordScrypt(password: string, saltHex: string): string {
+  return crypto.scryptSync(password, Buffer.from(saltHex, 'hex'), 64).toString('hex');
+}
+
+function safeEqualText(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf-8');
+  const bufB = Buffer.from(b, 'utf-8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function getEnvAdminCredentials(): { adminId: string; password: string } | null {
+  const envPass = (process.env.ADMIN_DASHBOARD_PASSWORD ?? '').trim();
+  if (!envPass) return null;
+  const envId = (process.env.ADMIN_DASHBOARD_ID ?? '').trim() || ADMIN_EMAIL;
+  return { adminId: envId, password: envPass };
+}
+
+function getAdminAuthConfigState(): {
+  needsSetup: boolean;
+  source: 'env' | 'claimed' | 'none';
+} {
+  if (getEnvAdminCredentials()) {
+    return { needsSetup: false, source: 'env' };
+  }
+  if (savedAdminCredential?.hashHex && savedAdminCredential?.saltHex) {
+    return { needsSetup: false, source: 'claimed' };
+  }
+  return { needsSetup: true, source: 'none' };
+}
+
+function verifyAdminCredentials(adminId: string, password: string): boolean {
+  const cleanId = adminId.trim().toLowerCase();
+  if (!cleanId || !password) return false;
+
+  const envCred = getEnvAdminCredentials();
+  if (envCred) {
+    return (
+      safeEqualText(cleanId, envCred.adminId.toLowerCase()) &&
+      safeEqualText(password, envCred.password)
+    );
+  }
+  if (!savedAdminCredential) return false;
+  const candidateHash = hashPasswordScrypt(
+    password,
+    savedAdminCredential.saltHex,
+  );
+  return (
+    safeEqualText(cleanId, savedAdminCredential.adminId.toLowerCase()) &&
+    safeEqualText(candidateHash, savedAdminCredential.hashHex)
+  );
+}
+
+function issueAdminSessionToken(adminId: string): {
+  token: string;
+  expiresAt: number;
+} {
+  const now = Date.now();
+  const expiresAt = now + ADMIN_SESSION_TTL_MS;
+  const payload = Buffer.from(
+    JSON.stringify({ sub: adminId, iat: now, exp: expiresAt }),
+    'utf-8',
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', ADMIN_SESSION_SECRET)
+    .update(payload)
+    .digest('base64url');
+  return { token: `${payload}.${sig}`, expiresAt };
+}
+
+function getAdminSessionTokenHash(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function verifyAdminSession(req: Request): { adminId: string } | null {
+  const rawHeader = req.headers['x-admin-session'];
+  const token = typeof rawHeader === 'string' ? rawHeader.trim() : '';
+  if (!token || token.length > 2048) return null;
+
+  const dotIdx = token.indexOf('.');
+  if (dotIdx <= 0) return null;
+  const payload = token.slice(0, dotIdx);
+  const sig = token.slice(dotIdx + 1);
+  if (!payload || !sig) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', ADMIN_SESSION_SECRET)
+    .update(payload)
+    .digest('base64url');
+  if (!safeEqualText(sig, expectedSig)) return null;
+
+  const tokenHash = getAdminSessionTokenHash(token);
+  const revokedExp = revokedAdminTokenHashes.get(tokenHash);
+  if (revokedExp && revokedExp > Date.now()) return null;
+
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(payload, 'base64url').toString('utf-8'),
+    );
+    if (
+      typeof parsed?.sub !== 'string' ||
+      typeof parsed?.exp !== 'number' ||
+      parsed.exp <= Date.now()
+    ) {
+      return null;
+    }
+    return { adminId: parsed.sub };
+  } catch {
+    return null;
+  }
+}
+
+function revokeAdminSessionToken(req: Request): void {
+  const rawHeader = req.headers['x-admin-session'];
+  const token = typeof rawHeader === 'string' ? rawHeader.trim() : '';
+  if (!token) return;
+  const now = Date.now();
+  for (const [k, exp] of revokedAdminTokenHashes.entries()) {
+    if (exp <= now) revokedAdminTokenHashes.delete(k);
+  }
+  revokedAdminTokenHashes.set(
+    getAdminSessionTokenHash(token),
+    now + ADMIN_SESSION_TTL_MS,
+  );
+}
+
+function checkAdminRateLimit(ip: string): {
+  allowed: boolean;
+  retryAfterSec?: number;
+} {
+  const now = Date.now();
+  const windowMs = 10 * 60 * 1000;
+  const entry = adminLoginAttempts.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    return { allowed: true };
+  }
+  if (entry.count >= 10) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)),
+    };
+  }
+  return { allowed: true };
+}
+
+function recordFailedAdminLogin(ip: string): void {
+  const now = Date.now();
+  const windowMs = 10 * 60 * 1000;
+  const entry = adminLoginAttempts.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    adminLoginAttempts.set(ip, { count: 1, resetAt: now + windowMs });
+  } else {
+    entry.count += 1;
+  }
+}
+
 let botConfig: BotConfig = {
   businessName: 'Tata Spare Parts',
   botName: 'Tata Spare Parts',
@@ -147,6 +320,18 @@ function loadPersistedState() {
     if (typeof parsed?.chatUsersWebhookUrl === 'string') {
       chatUsersWebhookUrl = parsed.chatUsersWebhookUrl.trim();
     }
+    if (
+      parsed?.adminCredential &&
+      typeof parsed.adminCredential.adminId === 'string' &&
+      typeof parsed.adminCredential.saltHex === 'string' &&
+      typeof parsed.adminCredential.hashHex === 'string'
+    ) {
+      savedAdminCredential = {
+        adminId: parsed.adminCredential.adminId.trim(),
+        saltHex: parsed.adminCredential.saltHex,
+        hashHex: parsed.adminCredential.hashHex,
+      };
+    }
   } catch {
     // Ignore corrupt or unreadable cache and keep defaults
   }
@@ -169,6 +354,7 @@ function savePersistedState() {
         sheet: sheetToPersist,
         botConfig,
         ...(chatUsersWebhookUrl ? { chatUsersWebhookUrl } : {}),
+        ...(savedAdminCredential ? { adminCredential: savedAdminCredential } : {}),
       }),
       'utf-8',
     );
@@ -7845,7 +8031,101 @@ async function startServer() {
     });
   });
 
+  // --- Admin Dashboard Auth (protects "/" only; "/chat" never requires admin login) ---
+  app.get('/api/admin/auth/status', (req: Request, res: Response) => {
+    const cfg = getAdminAuthConfigState();
+    const session = verifyAdminSession(req);
+    if (session) {
+      res.json({
+        authenticated: true,
+        adminId: session.adminId,
+        needsSetup: false,
+        source: cfg.source,
+      });
+      return;
+    }
+    res.json({
+      authenticated: false,
+      needsSetup: cfg.needsSetup,
+      source: cfg.source,
+    });
+  });
+
+  app.post('/api/admin/auth/setup', (req: Request, res: Response) => {
+    const cfg = getAdminAuthConfigState();
+    if (!cfg.needsSetup) {
+      res.status(409).json({
+        error: 'Admin login is already configured.',
+      });
+      return;
+    }
+    const adminId = String(req.body?.adminId ?? '').trim();
+    const password = String(req.body?.password ?? '');
+    if (!adminId || adminId.length > 120) {
+      res.status(400).json({ error: 'Valid Admin ID is required.' });
+      return;
+    }
+    if (password.length < 8 || password.length > 200) {
+      res.status(400).json({
+        error: 'Password must be between 8 and 200 characters.',
+      });
+      return;
+    }
+    const saltHex = crypto.randomBytes(16).toString('hex');
+    const hashHex = hashPasswordScrypt(password, saltHex);
+    savedAdminCredential = { adminId, saltHex, hashHex };
+    savePersistedState();
+    const { token, expiresAt } = issueAdminSessionToken(adminId);
+    res.status(201).json({ token, adminId, expiresAt });
+  });
+
+  app.post('/api/admin/auth/login', (req: Request, res: Response) => {
+    const cfg = getAdminAuthConfigState();
+    if (cfg.needsSetup) {
+      res.status(409).json({
+        error: 'Admin login is not configured yet. Please complete setup first.',
+      });
+      return;
+    }
+    const clientIp =
+      (typeof req.headers['x-forwarded-for'] === 'string'
+        ? req.headers['x-forwarded-for'].split(',')[0].trim()
+        : '') ||
+      req.ip ||
+      'unknown';
+    const rate = checkAdminRateLimit(clientIp);
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: `Too many failed attempts. Please wait ${rate.retryAfterSec}s and try again.`,
+      });
+      return;
+    }
+    const adminId = String(req.body?.adminId ?? '').trim();
+    const password = String(req.body?.password ?? '');
+    if (!verifyAdminCredentials(adminId, password)) {
+      recordFailedAdminLogin(clientIp);
+      res.status(401).json({ error: 'Invalid Admin ID or Password.' });
+      return;
+    }
+    adminLoginAttempts.delete(clientIp);
+    const canonicalId =
+      getEnvAdminCredentials()?.adminId ||
+      savedAdminCredential?.adminId ||
+      adminId;
+    const { token, expiresAt } = issueAdminSessionToken(canonicalId);
+    res.json({ token, adminId: canonicalId, expiresAt });
+  });
+
+  app.post('/api/admin/auth/logout', (req: Request, res: Response) => {
+    revokeAdminSessionToken(req);
+    res.json({ ok: true });
+  });
+
   app.get('/api/sheet', async (req: Request, res: Response) => {
+    if (!verifyAdminSession(req)) {
+      res.status(401).json({ error: 'Admin login required.' });
+      return;
+    }
     await refreshPublicSheetIfNeeded();
     const verified = await verifyFirebaseIdToken(req);
     const isAdmin = verified?.email?.toLowerCase() === ADMIN_EMAIL;
@@ -7862,6 +8142,10 @@ async function startServer() {
   });
 
   app.post('/api/sheet/sync', async (req: Request, res: Response) => {
+    if (!verifyAdminSession(req)) {
+      res.status(401).json({ error: 'Admin login required.' });
+      return;
+    }
     const verified = await verifyFirebaseIdToken(req);
     const hasShipmentAccess = canAccessShipmentInfo(verified?.email);
     const { sheet, config } = req.body ?? {};
@@ -8015,6 +8299,10 @@ async function startServer() {
   });
 
   app.post('/api/sheet/reset-demo', async (req: Request, res: Response) => {
+    if (!verifyAdminSession(req)) {
+      res.status(401).json({ error: 'Admin login required.' });
+      return;
+    }
     const verified = await verifyFirebaseIdToken(req);
     activeSheet = {
       ...structuredClone(DEFAULT_SHEET),
@@ -8030,6 +8318,10 @@ async function startServer() {
   });
 
   app.post('/api/sheet/fetch-public', async (req: Request, res: Response) => {
+    if (!verifyAdminSession(req)) {
+      res.status(401).json({ error: 'Admin login required.' });
+      return;
+    }
     const verified = await verifyFirebaseIdToken(req);
     const rawUrl = String(req.body?.url ?? '').trim();
     const parsed = parsePublicGoogleSheetUrl(rawUrl);
@@ -8075,6 +8367,10 @@ async function startServer() {
   });
 
   app.post('/api/sheet/refresh', async (req: Request, res: Response) => {
+    if (!verifyAdminSession(req)) {
+      res.status(401).json({ error: 'Admin login required.' });
+      return;
+    }
     try {
       const verified = await verifyFirebaseIdToken(req);
       await refreshPublicSheetIfNeeded(true);
@@ -8961,6 +9257,10 @@ async function startServer() {
   });
 
   app.post('/api/admin/webhook', async (req: Request, res: Response) => {
+    if (!verifyAdminSession(req)) {
+      res.status(401).json({ error: 'Admin login required.' });
+      return;
+    }
     const verified = await verifyFirebaseIdToken(req);
     if (!verified) {
       res.status(401).json({ error: 'Authentication required.' });

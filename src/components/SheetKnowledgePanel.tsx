@@ -27,6 +27,7 @@ interface SheetKnowledgePanelProps {
   sheet: SheetData;
   user: User | null;
   hasGoogleToken: boolean;
+  adminToken?: string;
   onAuthChange: (user: User | null, hasToken: boolean) => void;
   onSheetUpdated: (nextSheet: SheetData) => void;
 }
@@ -38,6 +39,7 @@ export const SheetKnowledgePanel: React.FC<SheetKnowledgePanelProps> = ({
   sheet,
   user,
   hasGoogleToken,
+  adminToken,
   onAuthChange,
   onSheetUpdated,
 }) => {
@@ -238,7 +240,10 @@ export const SheetKnowledgePanel: React.FC<SheetKnowledgePanelProps> = ({
 
       const syncRes = await fetch('/api/sheet/sync', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(adminToken ? { 'X-Admin-Session': adminToken } : {}),
+        },
         body: JSON.stringify({
           sheet: {
             spreadsheetId: loadedSpreadsheetId,
@@ -285,7 +290,10 @@ export const SheetKnowledgePanel: React.FC<SheetKnowledgePanelProps> = ({
     try {
       const res = await fetch('/api/sheet/fetch-public', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(adminToken ? { 'X-Admin-Session': adminToken } : {}),
+        },
         body: JSON.stringify({ url: publicUrl }),
       });
       const data = await res.json();
@@ -316,7 +324,10 @@ export const SheetKnowledgePanel: React.FC<SheetKnowledgePanelProps> = ({
   const handleResetDemo = async () => {
     setStatusMessage(null);
     try {
-      const res = await fetch('/api/sheet/reset-demo', { method: 'POST' });
+      const res = await fetch('/api/sheet/reset-demo', {
+        method: 'POST',
+        headers: adminToken ? { 'X-Admin-Session': adminToken } : undefined,
+      });
       const data = await res.json();
       if (res.ok && data.sheet) {
         onSheetUpdated(data.sheet);
@@ -359,7 +370,10 @@ export const SheetKnowledgePanel: React.FC<SheetKnowledgePanelProps> = ({
       );
       const res = await fetch('/api/sheet/sync', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(adminToken ? { 'X-Admin-Session': adminToken } : {}),
+        },
         body: JSON.stringify({
           sheet: {
             ...sheet,

@@ -8,6 +8,8 @@ import { WhatsAppSimulator } from './components/WhatsAppSimulator';
 import { ShareChatLinkCard } from './components/ShareChatLinkCard';
 import { ChatUsersAccessCard } from './components/ChatUsersAccessCard';
 import { WhatsAppCustomerChat } from './components/WhatsAppCustomerChat';
+import { AdminLoginGate } from './components/AdminLoginGate';
+import { Lock } from 'lucide-react';
 import type {
   BotConfig,
   ServerCapabilities,
@@ -26,6 +28,13 @@ export default function App() {
   const [previewFullChat, setPreviewFullChat] = useState(false);
   const [lang, setLang] = useState<UiLanguage>('en');
   const copy = t(lang);
+
+  const [adminAuthLoading, setAdminAuthLoading] = useState<boolean>(
+    () => !isDirectChatRoute(),
+  );
+  const [adminNeedsSetup, setAdminNeedsSetup] = useState<boolean>(false);
+  const [adminToken, setAdminToken] = useState<string>('');
+  const [adminId, setAdminId] = useState<string>('');
 
   const [user, setUser] = useState<User | null>(null);
   const [hasGoogleToken, setHasGoogleToken] = useState(false);
@@ -111,9 +120,33 @@ export default function App() {
   useEffect(() => {
     if (directChat) return;
     let active = true;
+    async function checkAdminStatus() {
+      try {
+        const res = await fetch('/api/admin/auth/status');
+        const data = await res.json().catch(() => ({}));
+        if (!active) return;
+        setAdminNeedsSetup(Boolean(data?.needsSetup));
+      } catch {
+        if (!active) return;
+        setAdminNeedsSetup(false);
+      } finally {
+        if (active) setAdminAuthLoading(false);
+      }
+    }
+    checkAdminStatus();
+    return () => {
+      active = false;
+    };
+  }, [directChat]);
+
+  useEffect(() => {
+    if (directChat || !adminToken) return;
+    let active = true;
     async function loadInitialState() {
       try {
-        const headers: Record<string, string> = {};
+        const headers: Record<string, string> = {
+          'X-Admin-Session': adminToken,
+        };
         if (user) {
           const idToken = await user.getIdToken().catch(() => '');
           if (idToken) headers['X-Firebase-Auth'] = idToken;
@@ -123,6 +156,11 @@ export default function App() {
           fetch('/api/config'),
           getPublicBotConfig().catch(() => null),
         ]);
+        if (sheetRes.status === 401) {
+          if (!active) return;
+          setAdminToken('');
+          return;
+        }
         if (!sheetRes.ok || !configRes.ok) {
           throw new Error('Failed to load workspace configuration.');
         }
@@ -154,10 +192,33 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [directChat, user]);
+  }, [directChat, adminToken, user]);
 
   if (directChat) {
     return <WhatsAppCustomerChat />;
+  }
+
+  if (adminAuthLoading) {
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center">
+        <div className="text-sm text-slate-500">Checking access...</div>
+      </div>
+    );
+  }
+
+  if (!adminToken) {
+    return (
+      <AdminLoginGate
+        needsSetup={adminNeedsSetup}
+        initialAdminId={adminId}
+        onAuthenticated={(tok, id) => {
+          setAdminToken(tok);
+          setAdminId(id);
+          setAdminNeedsSetup(false);
+          setLoadError(null);
+        }}
+      />
+    );
   }
 
   if (previewFullChat) {
@@ -179,6 +240,19 @@ export default function App() {
     if (res) {
       setUser(res.user);
       setHasGoogleToken(true);
+    }
+  };
+
+  const handleLockDashboard = async () => {
+    const tok = adminToken;
+    setAdminToken('');
+    setSheet(null);
+    setPreviewFullChat(false);
+    if (tok) {
+      await fetch('/api/admin/auth/logout', {
+        method: 'POST',
+        headers: { 'X-Admin-Session': tok },
+      }).catch(() => undefined);
     }
   };
 
@@ -253,8 +327,17 @@ export default function App() {
             </a>
           </nav>
 
-          {/* Zone 3: 1 primary action */}
-          <div className="shrink-0">
+          {/* Zone 3: 1 primary action + Lock button */}
+          <div className="shrink-0 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleLockDashboard}
+              title="Lock Dashboard"
+              className="h-9 px-3 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <Lock className="w-3.5 h-3.5" />
+              Lock
+            </button>
             <button
               type="button"
               onClick={() => setPreviewFullChat(true)}
@@ -338,6 +421,7 @@ export default function App() {
                   sheet={sheet}
                   user={user}
                   hasGoogleToken={hasGoogleToken}
+                  adminToken={adminToken}
                   onAuthChange={(nextUser, hasTok) => {
                     setUser(nextUser);
                     setHasGoogleToken(hasTok);
@@ -362,6 +446,7 @@ export default function App() {
             <ShareChatLinkCard
               lang={lang}
               user={user}
+              adminToken={adminToken}
               botConfig={botConfig}
               capabilities={capabilities}
               onConfigSaved={(nextConfig) => setBotConfig(nextConfig)}
@@ -372,6 +457,7 @@ export default function App() {
             <ChatUsersAccessCard
               lang={lang}
               user={user}
+              adminToken={adminToken}
               hasGoogleToken={hasGoogleToken}
               sheet={sheet}
               onConnectGoogle={handleDashboardGoogleSignIn}

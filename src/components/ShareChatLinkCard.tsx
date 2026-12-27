@@ -20,6 +20,7 @@ const ADMIN_EMAIL = 'mostofarenew@gmail.com';
 interface ShareChatLinkCardProps {
   lang: UiLanguage;
   user?: User | null;
+  adminToken?: string;
   botConfig: BotConfig;
   capabilities: ServerCapabilities | null;
   onConfigSaved: (nextConfig: BotConfig) => void;
@@ -29,6 +30,7 @@ interface ShareChatLinkCardProps {
 export const ShareChatLinkCard: React.FC<ShareChatLinkCardProps> = ({
   lang,
   user,
+  adminToken,
   botConfig,
   capabilities,
   onConfigSaved,
@@ -55,6 +57,7 @@ export const ShareChatLinkCard: React.FC<ShareChatLinkCardProps> = ({
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
+        ...(adminToken ? { 'X-Admin-Session': adminToken } : {}),
       };
       if (user) {
         const idToken = await user.getIdToken().catch(() => '');
